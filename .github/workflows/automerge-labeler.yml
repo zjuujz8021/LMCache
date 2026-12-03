@@ -14,7 +14,7 @@ jobs:
       - name: Check changed files
         if: github.event.action == 'auto_merge_enabled'
         id: changed-files
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const { data: files } = await github.rest.pulls.listFiles({
