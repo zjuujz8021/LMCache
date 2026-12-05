@@ -2422,6 +2422,7 @@ class LMCacheConnectorV1Impl:
                     raise ValueError("Invalid decoder DCP cache geometry")
                 self._dsa_dcp_size = dcp_size
                 from vllm.v1.core.dsa_shared_pool import (
+                    dsa_dcp_reserved_blocks,
                     dsa_scratch_blocks_for_topk, dsa_shared_block_layout,
                 )
 
@@ -2430,11 +2431,15 @@ class LMCacheConnectorV1Impl:
                     kv_cache_config.dsa_index_topk, latent_spec.block_size,
                     kv_cache_config.dsa_num_speculative_tokens + 1,
                 )
-                self._dsa_dcp_live_origin = cdiv(scratch, bundle) * bundle
+                scratch, fixed_prompt = dsa_dcp_reserved_blocks(
+                    scratch, latent_spec.block_size, dcp_size, bundle,
+                    getattr(latent_spec, "dsa_compact_startup_resident_prompt_tokens", 0),
+                )
+                self._dsa_dcp_live_origin = scratch + fixed_prompt
                 from lmcache.integration.vllm.dcp import DcpColdLoadGeometry
 
                 self._dsa_dcp_cold_geometry = DcpColdLoadGeometry(
-                    self._dsa_dcp_live_origin * latent_spec.block_size * dcp_size,
+                    scratch * latent_spec.block_size * dcp_size,
                     vllm_config.model_config.max_model_len,
                     kv_cache_config.dsa_num_speculative_tokens,
                 )
