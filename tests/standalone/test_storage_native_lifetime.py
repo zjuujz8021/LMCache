@@ -86,6 +86,27 @@ def test_every_participating_stream_must_complete():
     assert len(retired) == 1
 
 
+def test_logical_stream_ids_do_not_drain_the_launch_queue() -> None:
+    """Use one fence per device/stream, including the default stream (ID 0)."""
+    lifetime, source, _, events, _ = fixture()
+
+    class Stream:
+        def __init__(self, device: int, index: int) -> None:
+            self.device_index = device
+            self.stream_id = index
+
+        @property
+        def npu_stream(self) -> int:
+            raise AssertionError("Reading the native handle can flush queued work")
+
+    for device, index in ((0, 0), (0, 0), (0, 1), (1, 0)):
+        lifetime.note(source, Stream(device, index))
+    lifetime.retire_source(source)
+    assert len(events) == 3
+    lifetime.close()
+    source.owner_lease.release("never_imported")
+
+
 def test_event_query_failure_retains_owner_and_refuses_shutdown():
     lifetime, source, retired, events, errors = fixture()
     lifetime.note(source, SimpleNamespace(npu_stream=1))

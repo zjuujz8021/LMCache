@@ -47,7 +47,11 @@ class NativeSourceLifetime:
                 hold.mark_imported()
                 record = _NativeSource(source, hold)
                 self._active[key] = record
-            stream_id = getattr(stream, "npu_stream", None)
+            # torch_npu exposes stream_id as host metadata. Reading the raw
+            # npu_stream handle can drain the launch queue between SDMA batches.
+            stream_id = getattr(stream, "stream_id", None)
+            if stream_id is None:
+                stream_id = getattr(stream, "npu_stream", None)
             stream_key = (
                 int(getattr(stream, "device_index", -1)),
                 id(stream) if stream_id is None else int(stream_id),
