@@ -748,6 +748,57 @@ def test_cold_load_optional_resident_flag_on_active_and_passive_ranks(
         assert adapter.lmcache_engine.compact_source_importer.sources_drained()
 
 
+def test_fixed_prompt_queued_before_indexer_join_and_fenced_before_publish(definitions):
+    from lmcache.integration.vllm.cold_load import ColdLoadCoordinator
+
+    adapter, plan, _, _ = setup(definitions)
+    request = plan["request"]
+    request.dsa_fixed_prompt_block_ids = (17,)
+    submitted, indexer, device_done = Future(), Future(), Future()
+    published = []
+
+    def prewarm(req, source, caches):
+        assert req is request and source.owner_lease.is_valid()
+        assert caches is plan["latent_kvcaches"]
+        assert plan["latent_shared_ready"].done()
+        submitted.set_result(True)
+        return req.dsa_fixed_prompt_block_ids
+
+    class Owner:
+        def publish(self, req_id, entry, state, aborted):
+            assert not aborted and state.cold_fixed_prompt_plan == (17,)
+            published.append(req_id)
+
+        def fail(self, *args):
+            pytest.fail("unexpected load failure")
+
+        def requires_restart(self):
+            return False
+
+    owner = Owner()
+    coordinator = ColdLoadCoordinator(owner.publish, owner.fail, owner.requires_restart)
+    adapter.prewarm_cold_fixed_prompt = prewarm
+    adapter._record_dsa_cold_dense_load_readiness = lambda state: setattr(
+        state, "dense_load_readiness", NS(query=device_done.done)
+    )
+    worker.submit_prepare(adapter, plan)
+    with ThreadPoolExecutor(1) as executor:
+        job = executor.submit(worker.run_cold, adapter, plan, None, indexer)
+        coordinator.futures["req"] = (1, job, request, {9}, indexer)
+        try:
+            submitted.result(timeout=3)
+            assert not job.done() and coordinator.poll() is None
+        finally:
+            indexer.set_result(None)
+        state = job.result(timeout=3)
+    try:
+        assert coordinator.poll() is None and not published
+        device_done.set_result(None)
+        assert coordinator.poll() == {"req"} and published == ["req"]
+    finally:
+        worker.release_sources(state, adapter.lmcache_engine)
+
+
 def test_ready_cpu_job_does_not_publish_before_entire_predecessor(definitions):
     adapter, plan, _, _ = setup(definitions)
     worker.submit_prepare(adapter, plan)

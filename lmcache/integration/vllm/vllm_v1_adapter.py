@@ -1312,6 +1312,8 @@ class WorkerRetrieveState:
     cold_publication_proof: Optional[
         tuple[str, int, int, PreparedSparseSource]
     ] = field(default=None, repr=False)
+    # One-shot handoff from this cold-load generation to its first decode.
+    cold_fixed_prompt_plan: Any = field(default=None, repr=False, kw_only=True)
     dense_load_readiness: Optional[Any] = field(default=None, repr=False)
     dense_load_readiness_consumed: bool = field(default=False, repr=False)
     dense_load_source_owners: tuple[Any, ...] = field(
@@ -1343,6 +1345,7 @@ class WorkerRetrieveState:
     def clear_group(self, kv_group: int) -> None:
         if kv_group == 0:
             self.dense_prefix_resident_tokens = 0
+            self.cold_fixed_prompt_plan = None
         for values in self.cache_kwargs(kv_group, dsa_two_groups=True).values():
             values.clear()
         self.cold_publication_proof = None
@@ -1511,6 +1514,10 @@ class ReqMeta:
     live_split_compact: bool = False
     live_split_latent_cpu: bool = False
     dsa_dcp_load: Optional[DsaDcpDenseLoad] = None
+    # Only the fixed latent pages, in table order, for a fresh compact load.
+    dsa_fixed_prompt_block_ids: tuple[int, ...] = field(
+        default=(), repr=False, kw_only=True
+    )
     dcp_write_layout: Any = None
     prefill_dma_num_slots: int = 0
     prefill_dma_latent_block_ids: Optional[tuple[int, ...]] = None
@@ -2403,6 +2410,7 @@ class LMCacheConnectorV1Impl:
         self._dsa_dcp_size = None
         self._dsa_dcp_live_origin = 0
         self._dsa_dcp_cold_geometry = None
+        self._fixed_prompt_geometry = None
         self._local_resident_prefix_tokens = 0
         if runtime_group_layer_counts is not None:
             latent_spec = kv_cache_config.kv_cache_groups[0].kv_cache_spec
@@ -2437,6 +2445,8 @@ class LMCacheConnectorV1Impl:
                 scratch, fixed_prompt = dsa_dcp_reserved_blocks(
                     scratch, latent_spec.block_size, dcp_size or 1, bundle, fixed_tokens,
                 )
+                if fixed_prompt:
+                    self._fixed_prompt_geometry = (scratch, fixed_prompt, fixed_tokens)
                 if not dcp_size:
                     # Local compact admission keeps this contiguous prefix in HBM.
                     self._local_resident_prefix_tokens = (scratch + fixed_prompt) * latent_spec.block_size
@@ -11875,6 +11885,7 @@ class LMCacheConnectorV1Impl:
         if not retry and (
             not request.load_spec.dsa_group1_direct_hbm
             or getattr(request.load_spec, "dsa_cold_resident_load", False)
+            or getattr(request, "dsa_fixed_prompt_block_ids", ())
         ):
             try:
                 self._synchronize_dsa_cold_dense_load()
@@ -12713,6 +12724,19 @@ class LMCacheConnectorV1Impl:
             dsa_dcp_load=dcp_load,
             request_configs=extract_request_configs(request.sampling_params),
         )
+        if (
+            not resident
+            and getattr(self, "_overlap_fixed_prompt_prewarm", False)
+            and load_spec.dsa_group1_direct_hbm
+            and not request.num_preemptions
+            and len(token_ids) == request.num_prompt_tokens
+        ):
+            # Compact admission has already allocated scratch, fixed and live.
+            # Only the fixed pages will be written by the latent load worker.
+            first, count, _ = self._fixed_prompt_geometry
+            req_meta.dsa_fixed_prompt_block_ids = tuple(
+                latent_block_ids[first : first + count]
+            )
         params = getattr(request, "kv_transfer_params", None)
         raw_capabilities = (
             params.get("live_split_capabilities", ())

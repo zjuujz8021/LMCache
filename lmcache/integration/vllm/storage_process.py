@@ -799,6 +799,13 @@ def run_cold(
         if getattr(request.load_spec, "dsa_cold_resident_load", False):
             load_prepared_dense_source(adapter, sources[0], plan, 0)
             state.dense_prefix_resident_tokens = plan["token_count"]
+        elif getattr(request, "dsa_fixed_prompt_block_ids", ()):
+            # Enqueue behind the source pointer upload, before joining Group 1.
+            # The existing dense-load event below fences both the fixed KV and
+            # the metadata uploads before the coordinator publishes completion.
+            state.cold_fixed_prompt_plan = adapter.prewarm_cold_fixed_prompt(
+                request, sources[0], plan["latent_kvcaches"]
+            )
         mark("resident_load_ms", "indexer_wait")
         indexer.result()
         mark("indexer_remaining_wait_ms", "state_publication")

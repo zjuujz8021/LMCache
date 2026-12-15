@@ -655,16 +655,15 @@ def test_completed_resident_restore_requires_both_groups(resident_tokens):
     assert not check(NS(load_spec=spec), state)
 
 
-@pytest.mark.parametrize("length", [129, 280, 4096, 16464, 18433, 20000])
-@pytest.mark.parametrize("dcp_size", [None, 4, 8])
-def test_resident_metadata_covers_full_hit_in_both_groups(length, dcp_size):
+@pytest.fixture
+def build_cold_meta():
     from dataclasses import dataclass
     from tests.standalone.test_storage_process_worker import loaded
     from test_checkpoint_adapter import SOURCE
 
     cdiv = lambda a, b: (a + b - 1) // b
     mapping = method("_build_slot_mapping", torch=torch, utils=NS(cdiv=cdiv))
-    build = method(
+    return method(
         "_build_dsa_cold_compact_meta",
         cdiv=cdiv,
         ReqMeta=NS,
@@ -676,6 +675,40 @@ def test_resident_metadata_covers_full_hit_in_both_groups(length, dcp_size):
         ),
         torch=torch,
     )
+
+
+@pytest.mark.parametrize("dcp_size", [None, 4])
+def test_fresh_compact_prewarm_only_passes_fixed_pages(build_cold_meta, dcp_size):
+    adapter = NS(
+        _block_size=128, _dsa_dcp_size=dcp_size,
+        _vllm_config=NS(parallel_config=NS(tensor_parallel_size=4)),
+        _group1_p2p_preferred=lambda: False,
+        _fixed_prompt_geometry=(2, 2, 256), _overlap_fixed_prompt_prewarm=True,
+    )
+    request = NS(
+        request_id="r", all_token_ids=list(range(2048)), sampling_params=None,
+        num_prompt_tokens=2048, num_preemptions=0,
+    )
+    spec = NS(
+        lmcache_cached_tokens=2048, dsa_remap_frontier=2047,
+        dsa_group1_direct_hbm=True,
+    )
+    blocks = ([5, 6, 21, 22, 81, 82], list(range(10, 26)))
+    meta = build_cold_meta(adapter, request, blocks, spec)
+    assert meta.dsa_fixed_prompt_block_ids == (21, 22)
+    assert not meta.slot_mapping and meta.dsa_nonresident_frontier == 2047
+    request.num_preemptions = 1
+    assert not getattr(build_cold_meta(adapter, request, blocks, spec), "dsa_fixed_prompt_block_ids", ())
+    request.num_preemptions = 0
+    adapter._overlap_fixed_prompt_prewarm = False
+    assert not getattr(build_cold_meta(adapter, request, blocks, spec), "dsa_fixed_prompt_block_ids", ())
+
+
+@pytest.mark.parametrize("length", [129, 280, 4096, 16464, 18433, 20000])
+@pytest.mark.parametrize("dcp_size", [None, 4, 8])
+def test_resident_metadata_covers_full_hit_in_both_groups(length, dcp_size, build_cold_meta):
+    build = build_cold_meta
+    cdiv = lambda a, b: (a + b - 1) // b
     adapter = NS(
         _block_size=128,
         _dsa_dcp_size=dcp_size,
